@@ -57,6 +57,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -297,8 +298,50 @@ public abstract class FileDeletionBase<T extends Snapshot> {
                 manifestReadParallelism);
     }
 
+    private static final int BATCH_DELETE_SIZE = 1000;
+
     public void cleanDataFiles(Collection<Path> dataFiles) {
-        executeAll(new LinkedHashSet<>(dataFiles), fileIO::deleteQuietly);
+        if (dataFiles.isEmpty()) {
+            return;
+        }
+        executeAll(buildDeleteTasks(new LinkedHashSet<>(dataFiles)));
+    }
+
+    private List<Runnable> buildDeleteTasks(Collection<Path> uniquePaths) {
+        List<Runnable> tasks = new ArrayList<>();
+        if (uniquePaths.isEmpty()) {
+            return tasks;
+        }
+        if (uniquePaths.size() == 1) {
+            Path only = uniquePaths.iterator().next();
+            if (only != null) {
+                tasks.add(() -> fileIO.deleteQuietly(only));
+            }
+            return tasks;
+        }
+        Map<Pair<String, String>, List<Path>> grouped = new LinkedHashMap<>();
+        for (Path path : uniquePaths) {
+            if (path == null) {
+                continue;
+            }
+            Pair<String, String> key =
+                    Pair.of(path.toUri().getScheme(), path.toUri().getAuthority());
+            grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(path);
+        }
+        for (List<Path> group : grouped.values()) {
+            if (group.size() > 1 && fileIO.supportsBatchDelete(group.get(0))) {
+                for (int i = 0; i < group.size(); i += BATCH_DELETE_SIZE) {
+                    List<Path> batch =
+                            group.subList(i, Math.min(i + BATCH_DELETE_SIZE, group.size()));
+                    tasks.add(() -> fileIO.deleteFilesQuietly(batch));
+                }
+            } else {
+                for (Path path : group) {
+                    tasks.add(() -> fileIO.deleteQuietly(path));
+                }
+            }
+        }
+        return tasks;
     }
 
     private void collectUnusedStatisticsManifests(
@@ -402,9 +445,7 @@ public abstract class FileDeletionBase<T extends Snapshot> {
         for (String manifest : manifests) {
             tasks.add(() -> manifestFile.delete(manifest));
         }
-        for (Path indexFile : indexFiles) {
-            tasks.add(() -> fileIO.deleteQuietly(indexFile));
-        }
+        tasks.addAll(buildDeleteTasks(indexFiles));
         for (String indexManifest : indexManifests) {
             tasks.add(() -> indexFileHandler.deleteManifest(indexManifest));
         }

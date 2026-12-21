@@ -58,6 +58,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -137,6 +138,8 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
 
     private Options hadoopOptions;
     private boolean allowCache = true;
+    private boolean batchDeleteEnabled = true;
+    private int batchDeleteSize = OSSBatchDeleter.MAX_KEYS_PER_REQUEST;
 
     @Override
     public boolean isObjectStore() {
@@ -168,6 +171,8 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
         if (!hadoopOptions.containsKey(OSSUserAgent.PREFIX)) {
             hadoopOptions.set(OSSUserAgent.PREFIX, OSSUserAgent.prefix(context.options()));
         }
+        batchDeleteEnabled = OSSBatchDeleter.isBatchDeleteEnabled(hadoopOptions);
+        batchDeleteSize = OSSBatchDeleter.resolveBatchSize(hadoopOptions);
     }
 
     @Override
@@ -291,6 +296,31 @@ public class OSSFileIO extends HadoopCompliantFileIO implements HadoopOptionsPro
             throw e;
         } catch (Exception e) {
             throw new IOException("Failed to create blob presigned URL.", e);
+        }
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        return batchDeleteEnabled && OSSBatchDeleter.extractTarget(path, false) != null;
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (!batchDeleteEnabled || files == null || files.isEmpty()) {
+            super.deleteFilesQuietly(files);
+            return;
+        }
+        List<Path> failed =
+                OSSBatchDeleter.deleteFiles(
+                        files,
+                        false,
+                        (bucket, endpoint, sample) -> ossClient(sample),
+                        batchDeleteSize);
+        for (Path path : failed) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            deleteQuietly(path);
         }
     }
 

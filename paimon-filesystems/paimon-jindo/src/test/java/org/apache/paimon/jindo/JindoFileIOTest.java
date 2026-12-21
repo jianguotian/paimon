@@ -33,6 +33,8 @@ import com.aliyun.jindodata.types.JindoHadoopFileStatus;
 import com.aliyun.oss.ClientConfiguration;
 import com.aliyun.oss.HttpMethod;
 import com.aliyun.oss.OSSClient;
+import com.aliyun.oss.model.DeleteObjectsRequest;
+import com.aliyun.oss.model.DeleteObjectsResult;
 import com.aliyun.oss.model.ObjectMetadata;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataOutputStream;
@@ -52,8 +54,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -432,6 +439,235 @@ public class JindoFileIOTest {
                 .extracting(FileStatus::getStorageClass)
                 .containsExactly((String) null);
         assertThat(fileIO.getFileStatus(path).getStorageClass()).isNull();
+    }
+
+    @Test
+    public void testBatchDeleteStandardOssAndEmbeddedEndpoint() {
+        OSSClient client = mock(OSSClient.class);
+        List<DeleteObjectsRequest> requests = new ArrayList<>();
+        when(client.deleteObjects(any(DeleteObjectsRequest.class)))
+                .thenAnswer(
+                        inv -> {
+                            DeleteObjectsRequest req = inv.getArgument(0);
+                            requests.add(req);
+                            return new DeleteObjectsResult(req.getKeys());
+                        });
+
+        List<Path> singleDeletes = new ArrayList<>();
+        JindoFileIO fileIO =
+                new JindoFileIO(new JindoBatchDeleter(client, 2)) {
+                    @Override
+                    boolean isStandardOssObjectStore(Path path) {
+                        return true;
+                    }
+
+                    @Override
+                    public void deleteQuietly(Path file) {
+                        singleDeletes.add(file);
+                    }
+                };
+
+        Path p1 = new Path("oss://bucket/t/1.parquet");
+        Path p2 = new Path("oss://bucket/t/2.parquet");
+        Path p3 = new Path("oss://bucket/t/3.parquet");
+        assertThat(fileIO.supportsBatchDelete(p1)).isTrue();
+        fileIO.deleteFilesQuietly(Arrays.asList(p1, p2, p3));
+        assertThat(requests).hasSize(2);
+        assertThat(requests.get(0).isQuiet()).isFalse();
+        assertThat(requests.get(0).getKeys()).containsExactly("t/1.parquet", "t/2.parquet");
+        assertThat(requests.get(1).getKeys()).containsExactly("t/3.parquet");
+        assertThat(singleDeletes).isEmpty();
+        fileIO.close();
+        verify(client).shutdown();
+
+        // Embedded endpoint authority: oss://bucket.endpoint/path
+        List<String> capturedEndpoints = new ArrayList<>();
+        JindoBatchDeleter embeddedDeleter =
+                new JindoBatchDeleter() {
+                    @Override
+                    OSSClient clientFor(String bucket, String uriEndpoint) {
+                        capturedEndpoints.add(bucket + "@" + uriEndpoint);
+                        return client;
+                    }
+                };
+        JindoFileIO embeddedIO =
+                new JindoFileIO(embeddedDeleter) {
+                    @Override
+                    boolean isStandardOssObjectStore(Path path) {
+                        return true;
+                    }
+                };
+        Options opts = new Options();
+        opts.set("fs.oss.accessKeyId", "ak");
+        opts.set("fs.oss.accessKeySecret", "sk");
+        embeddedIO.configure(CatalogContext.create(opts));
+        Path embedded =
+                new Path("oss://my-bucket.oss-cn-hangzhou-internal.aliyuncs.com/t/1.parquet");
+        assertThat(embeddedIO.supportsBatchDelete(embedded)).isTrue();
+        embeddedIO.deleteFilesQuietly(Collections.singletonList(embedded));
+        assertThat(capturedEndpoints)
+                .containsExactly("my-bucket@oss-cn-hangzhou-internal.aliyuncs.com");
+    }
+
+    @Test
+    public void testBatchDeleteFallbacksAndSubclassOverrideProtection() {
+        Path p1 = new Path("oss://bucket/t/1.parquet");
+        Path p2 = new Path("oss://bucket/t/2.parquet");
+
+        // 1. OSS-HDFS / non-jobj must advertise supportsBatchDelete=false and fall back.
+        OSSClient client = mock(OSSClient.class);
+        List<Path> singleDeletes = new ArrayList<>();
+        JindoFileIO dlsIO =
+                new JindoFileIO(new JindoBatchDeleter(client, 1000)) {
+                    @Override
+                    boolean isStandardOssObjectStore(Path path) {
+                        return false;
+                    }
+
+                    @Override
+                    public void deleteQuietly(Path file) {
+                        singleDeletes.add(file);
+                    }
+                };
+        assertThat(dlsIO.supportsBatchDelete(p1)).isFalse();
+        dlsIO.deleteFilesQuietly(Arrays.asList(p1, p2));
+        verify(client, never()).deleteObjects(any());
+        assertThat(singleDeletes).containsExactly(p1, p2);
+
+        // 2. Missing creds, disabled flag, non-static provider, proxy, or bucket-scoped creds.
+        Options base = new Options();
+        base.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        base.set("fs.oss.accessKeyId", "ak");
+        base.set("fs.oss.accessKeySecret", "sk");
+        assertThat(configuredStandardOssIO(base, null).supportsBatchDelete(p1)).isTrue();
+        assertThat(configuredStandardOssIO(base, null).supportsBatchDelete(new Path("dls://b/t/1")))
+                .isFalse();
+
+        for (String[] override :
+                new String[][] {
+                    {"fs.oss.batch-delete.enabled", "false"},
+                    {"fs.oss.proxy.host", "proxy.internal"},
+                    {"fs.oss.bucket.bucket.accessKeyId", "bucket-ak"}
+                }) {
+            Options opts = new Options(base.toMap());
+            opts.set(override[0], override[1]);
+            assertThat(configuredStandardOssIO(opts, null).supportsBatchDelete(p1)).isFalse();
+        }
+        Configuration assumeRole = new Configuration(false);
+        assumeRole.set("fs.oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        assumeRole.set("fs.oss.accessKeyId", "ak");
+        assumeRole.set("fs.oss.accessKeySecret", "sk");
+        assumeRole.set(
+                "fs.oss.credentials.provider",
+                "com.aliyun.jindodata.oss.auth.AssumeRoleStsCredentialsProvider");
+        assertThat(configuredStandardOssIO(new Options(), assumeRole).supportsBatchDelete(p1))
+                .isFalse();
+
+        // 3. Subclass overriding delete(Path, boolean) must not be bypassed.
+        List<Path> intercepted = new ArrayList<>();
+        JindoFileIO subclassIO =
+                new JindoFileIO(new JindoBatchDeleter(client, 1000)) {
+                    @Override
+                    boolean isStandardOssObjectStore(Path path) {
+                        return true;
+                    }
+
+                    @Override
+                    public boolean delete(Path path, boolean recursive) {
+                        intercepted.add(path);
+                        return true;
+                    }
+                };
+        assertThat(subclassIO.supportsBatchDelete(p1)).isFalse();
+        subclassIO.deleteFilesQuietly(Arrays.asList(p1, p2));
+        verify(client, never()).deleteObjects(any());
+        assertThat(intercepted).containsExactly(p1, p2);
+    }
+
+    @Test
+    public void testJindoBatchDeleterConfigCacheAndDeferredClose() throws Exception {
+        Options opts = new Options();
+        opts.set("fs.oss.endpoint", "oss-default.example.com");
+        opts.set("fs.oss.bucket.special.endpoint", "oss-special.example.com");
+        opts.set("fs.oss.region", "cn-hangzhou");
+        opts.set("fs.oss.accessKeyId", "ak");
+        opts.set("fs.oss.accessKeySecret", "sk");
+        opts.set("fs.oss.securityToken", "sts");
+        opts.set("fs.oss.cname.enabled", "true");
+        opts.set("fs.oss.connection.secure.enabled", "false");
+        opts.set("fs.oss.attempts.maximum", "7");
+
+        assertThat(JindoBatchDeleter.resolveEndpoint(opts, "special", null))
+                .isEqualTo("oss-special.example.com");
+        assertThat(JindoBatchDeleter.resolveEndpoint(opts, "special", "oss-uri.example.com"))
+                .isEqualTo("oss-uri.example.com");
+
+        OSSClient client = JindoBatchDeleter.createDeleteClient(opts, "oss-special.example.com");
+        try {
+            assertThat(client.getEndpoint())
+                    .isEqualTo(URI.create("http://oss-special.example.com"));
+            assertThat(client.getObjectOperation().getRegion()).isEqualTo("cn-hangzhou");
+            assertThat(client.getClientConfiguration().getRetryStrategy())
+                    .isInstanceOf(org.apache.paimon.oss.OSSRetryStrategy.class);
+            assertThat(client.getClientConfiguration().isSupportCname()).isTrue();
+            assertThat(client.getClientConfiguration().getMaxErrorRetry()).isEqualTo(7);
+            assertThat(client.getClientConfiguration().getMaxConnections()).isEqualTo(32);
+        } finally {
+            client.shutdown();
+        }
+
+        // Shared client cache when allowCache=true vs isolated when allowCache=false.
+        JindoBatchDeleter d1 = new JindoBatchDeleter();
+        d1.configure(opts, true);
+        JindoBatchDeleter d2 = new JindoBatchDeleter();
+        d2.configure(opts, true);
+        OSSClient shared = d1.clientFor("normal", null);
+        assertThat(shared).isNotNull().isSameAs(d2.clientFor("normal", null));
+        d1.close();
+        d2.close();
+        JindoBatchDeleter uncached = new JindoBatchDeleter();
+        uncached.configure(opts, false);
+        assertThat(uncached.clientFor("normal", null)).isNotSameAs(shared);
+        uncached.close();
+
+        // Closing during an in-flight call defers shutdown until completion.
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        OSSClient mockClient = mock(OSSClient.class);
+        when(mockClient.deleteObjects(any(DeleteObjectsRequest.class)))
+                .thenAnswer(
+                        inv -> {
+                            entered.countDown();
+                            release.await(5, TimeUnit.SECONDS);
+                            return new DeleteObjectsResult(
+                                    ((DeleteObjectsRequest) inv.getArgument(0)).getKeys());
+                        });
+        JindoBatchDeleter deleter = new JindoBatchDeleter(mockClient, 1000);
+        Path p = new Path("oss://bucket/t/1.parquet");
+        Thread worker = new Thread(() -> deleter.deleteFiles(Collections.singletonList(p)));
+        worker.start();
+        assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+        deleter.close();
+        verify(mockClient, never()).shutdown();
+        assertThat(deleter.deleteFiles(Collections.singletonList(p))).containsExactly(p);
+        release.countDown();
+        worker.join(5_000);
+        verify(mockClient).shutdown();
+    }
+
+    private static JindoFileIO configuredStandardOssIO(Options options, Configuration hadoopConf) {
+        JindoFileIO fileIO =
+                new JindoFileIO() {
+                    @Override
+                    boolean isStandardOssObjectStore(Path path) {
+                        return true;
+                    }
+                };
+        fileIO.configure(
+                hadoopConf == null
+                        ? CatalogContext.create(options)
+                        : CatalogContext.create(options, hadoopConf));
+        return fileIO;
     }
 
     private static JindoHadoopFileStatus listedStatus(
