@@ -65,6 +65,9 @@ public class JindoPluginITCase {
     private static final String PRESIGNER_IMPLEMENTATION =
             "org.apache.paimon.jindo.JindoBlobPresigner";
 
+    private static final String BATCH_DELETER_IMPLEMENTATION =
+            "org.apache.paimon.jindo.JindoBatchDeleter";
+
     @TempDir java.nio.file.Path tempDir;
 
     @Test
@@ -95,7 +98,10 @@ public class JindoPluginITCase {
             for (String representativeClass :
                     Arrays.asList(
                             PRESIGNER_IMPLEMENTATION.replace('.', '/'),
+                            BATCH_DELETER_IMPLEMENTATION.replace('.', '/'),
                             "org/apache/paimon/oss/OSSBlobPresigner",
+                            "org/apache/paimon/oss/OSSBatchDeleter",
+                            "org/apache/paimon/oss/OSSRetryStrategy",
                             "com/google/gson/Gson",
                             "com/aliyun/oss/OSSClient",
                             "com/aliyuncs/DefaultAcsClient",
@@ -114,6 +120,7 @@ public class JindoPluginITCase {
                     Arrays.asList(
                             "org/apache/paimon/jindo/JindoFileIO.class",
                             "org/apache/paimon/jindo/JindoFileIO$BlobPresigner.class",
+                            "org/apache/paimon/jindo/JindoFileIO$BatchDeleter.class",
                             "org/apache/paimon/jindo/JindoLoader.class",
                             "META-INF/services/org.apache.paimon.fs.FileIOLoader")) {
                 assertThat(entries)
@@ -210,7 +217,7 @@ public class JindoPluginITCase {
                         entry ->
                                 entry.matches(
                                         PLUGIN_DIRECTORY
-                                                + "org/apache/paimon/(jindo/JindoBlobPresigner|oss/OSSBlobPresigner)(\\$[^/]+)?\\.class"));
+                                                + "org/apache/paimon/(jindo/(JindoBlobPresigner|JindoBatchDeleter)|oss/(OSSBlobPresigner|OSSBatchDeleter|OSSRetryStrategy))(\\$[^/]+)?\\.class"));
     }
 
     private static File pluginJar() throws Exception {
@@ -279,7 +286,11 @@ public class JindoPluginITCase {
             thread.setContextClassLoader(host);
             assertThatThrownBy(() -> host.loadClass(PRESIGNER_IMPLEMENTATION))
                     .isInstanceOf(ClassNotFoundException.class);
+            assertThatThrownBy(() -> host.loadClass(BATCH_DELETER_IMPLEMENTATION))
+                    .isInstanceOf(ClassNotFoundException.class);
             assertThat(host.getResource(PRESIGNER_IMPLEMENTATION.replace('.', '/') + ".class"))
+                    .isNull();
+            assertThat(host.getResource(BATCH_DELETER_IMPLEMENTATION.replace('.', '/') + ".class"))
                     .isNull();
             Class<?> optionsClass = host.loadClass(Options.class.getName());
             Map<String, String> settings = new HashMap<>();
@@ -336,6 +347,7 @@ public class JindoPluginITCase {
                 }
                 assertPluginResources(host, plugin);
                 assertBlobClient(implementation, optionsClass, options, plugin);
+                assertBatchDeleterPlugin(host, plugin, optionsClass, options);
                 assertThat(thread.getContextClassLoader()).isSameAs(host);
             }
             Class<?> serviceClass = host.loadClass("org.apache.paimon.fs.FileIOLoader");
@@ -378,19 +390,27 @@ public class JindoPluginITCase {
             throws Exception {
         Class<?> fileIOClass = loadClassFrom(host, "org.apache.paimon.jindo.JindoFileIO", jar);
         assertThat(fileIOClass.getDeclaredClasses())
-                .contains(host.loadClass(JindoFileIO.BlobPresigner.class.getName()))
+                .contains(
+                        host.loadClass(JindoFileIO.BlobPresigner.class.getName()),
+                        host.loadClass(JindoFileIO.BatchDeleter.class.getName()))
                 .allSatisfy(nestedClass -> assertThat(nestedClass.getClassLoader()).isSameAs(host));
         Object fileIO = fileIOClass.getConstructor().newInstance();
         Field presignerField = fileIOClass.getDeclaredField("blobPresigner");
         presignerField.setAccessible(true);
+        Field deleterField = fileIOClass.getDeclaredField("batchDeleter");
+        deleterField.setAccessible(true);
         try {
             assertThat(presignerField.get(fileIO)).as("Presigner is lazy").isNull();
+            assertThat(deleterField.get(fileIO)).as("BatchDeleter is lazy").isNull();
             Class<?> contextClass = host.loadClass(CatalogContext.class.getName());
             Object context =
                     contextClass.getMethod("create", options.getClass()).invoke(null, options);
             fileIOClass.getMethod("configure", contextClass).invoke(fileIO, context);
             assertThat(presignerField.get(fileIO))
                     .as("Configuration does not load the plugin")
+                    .isNull();
+            assertThat(deleterField.get(fileIO))
+                    .as("Configuration does not load batch deleter plugin")
                     .isNull();
             Class<?> pathClass = host.loadClass(Path.class.getName());
             Class<?> descriptorClass = host.loadClass(BlobDescriptor.class.getName());
@@ -470,6 +490,35 @@ public class JindoPluginITCase {
                             "security-token=security-token");
         } finally {
             client.getClass().getMethod("shutdown").invoke(client);
+        }
+    }
+
+    private static void assertBatchDeleterPlugin(
+            ClassLoader host, ClassLoader plugin, Class<?> optionsClass, Object options)
+            throws Exception {
+        Class<?> deleterClass = Class.forName(BATCH_DELETER_IMPLEMENTATION, true, plugin);
+        assertThat(deleterClass.getClassLoader()).isSameAs(plugin).isNotSameAs(host);
+        assertThat(deleterClass.getInterfaces())
+                .contains(host.loadClass(JindoFileIO.BatchDeleter.class.getName()));
+        for (String privateClass :
+                Arrays.asList(
+                        "org.apache.paimon.oss.OSSBatchDeleter",
+                        "org.apache.paimon.oss.OSSRetryStrategy")) {
+            assertThat(Class.forName(privateClass, true, plugin).getClassLoader()).isSameAs(plugin);
+        }
+        Object deleter = deleterClass.getConstructor().newInstance();
+        try {
+            deleterClass
+                    .getMethod("configure", optionsClass, boolean.class)
+                    .invoke(deleter, options, false);
+            Method clientFor =
+                    deleterClass.getDeclaredMethod("clientFor", String.class, String.class);
+            clientFor.setAccessible(true);
+            Object client = clientFor.invoke(deleter, "bucket", null);
+            assertThat(client).isNotNull();
+            assertThat(client.getClass().getClassLoader()).isSameAs(plugin);
+        } finally {
+            deleterClass.getMethod("close").invoke(deleter);
         }
     }
 

@@ -24,6 +24,7 @@ import org.apache.paimon.options.Options;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.List;
 
 /**
  * A {@link FileIO} for plugin jar. {@link FileIO} is serializable, so plugin FileIO should be
@@ -102,6 +103,47 @@ public abstract class PluginFileIO implements FileIO, HadoopOptionsProvider {
     @Override
     public boolean delete(Path path, boolean recursive) throws IOException {
         return wrap(() -> fileIO(path).delete(path, recursive));
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        if (path == null) {
+            return false;
+        }
+        try {
+            return wrap(() -> fileIO(path).supportsBatchDelete(path));
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Failed to check batch delete support for {}", path, e);
+            return false;
+        }
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        Path first = null;
+        for (Path file : files) {
+            if (file != null) {
+                first = file;
+                break;
+            }
+        }
+        if (first == null) {
+            return;
+        }
+        final Path firstPath = first;
+        try {
+            FileIO resolved = wrap(() -> fileIO(firstPath));
+            wrap(
+                    () -> {
+                        resolved.deleteFilesQuietly(files);
+                        return null;
+                    });
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Exception occurs when batch deleting {} files.", files.size(), e);
+        }
     }
 
     @Override

@@ -26,6 +26,9 @@ import org.apache.paimon.options.Options;
 import java.io.IOException;
 import java.io.Serializable;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -101,6 +104,48 @@ public class ResolvingFileIO implements FileIO {
     @Override
     public boolean delete(Path path, boolean recursive) throws IOException {
         return wrap(() -> fileIO(path).delete(path, recursive));
+    }
+
+    @Override
+    public boolean supportsBatchDelete(Path path) {
+        if (path == null) {
+            return false;
+        }
+        try {
+            return wrap(() -> fileIO(path).supportsBatchDelete(path));
+        } catch (IOException | RuntimeException e) {
+            LOG.debug("Failed to check batch delete support for {}", path, e);
+            return false;
+        }
+    }
+
+    @Override
+    public void deleteFilesQuietly(List<Path> files) {
+        if (files == null || files.isEmpty()) {
+            return;
+        }
+        Map<CacheKey, List<Path>> grouped = new LinkedHashMap<>();
+        for (Path file : files) {
+            if (file != null) {
+                CacheKey key = new CacheKey(file.toUri().getScheme(), file.toUri().getAuthority());
+                grouped.computeIfAbsent(key, k -> new ArrayList<>()).add(file);
+            }
+        }
+        for (List<Path> group : grouped.values()) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
+            try {
+                FileIO resolved = wrap(() -> fileIO(group.get(0)));
+                wrap(
+                        () -> {
+                            resolved.deleteFilesQuietly(group);
+                            return null;
+                        });
+            } catch (IOException | RuntimeException e) {
+                LOG.warn("Exception occurs when batch deleting {} files.", group.size(), e);
+            }
+        }
     }
 
     @Override
